@@ -1,0 +1,1634 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ginza Industries Ltd. - Team Task Delegator</title>
+    
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- React, Babel and Firebase scripts are moved to just before the app script to avoid blocking page parse.
+        Using production React builds reduces payload for faster startup. Keep Tailwind in head so styles apply early. -->
+    
+    <style>
+        /* Simple fade-in animation */
+        @keyframes fadeIn {
+            from { opacity: 0; transform: translateY(-10px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        .fade-in {
+            animation: fadeIn 0.5s ease-out forwards;
+        }
+        .loader {
+            border: 4px solid #f3f3f3;
+            border-top: 4px solid #4f46e5;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+    </style>
+</head>
+<body class="bg-gray-100 antialiased">
+    <noscript>You need to enable JavaScript to run this app.</noscript>
+    <div id="root"></div>
+
+    <!-- Load JS libraries here (deferred) so the initial HTML/CSS parse isn't blocked. -->
+    <script defer src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script defer src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script defer src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/9.22.0/firebase-app-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/9.22.0/firebase-auth-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/9.22.0/firebase-firestore-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/9.22.0/firebase-functions-compat.js"></script>
+
+    <script type="text/babel">
+        const { useState, useEffect, useMemo, useCallback } = React;
+
+        // --- !!! IMPORTANT FIREBASE CONFIGURATION REQUIRED !!! ---
+        // You MUST replace these placeholder values with your own from the Firebase Console.
+        const firebaseConfig = {
+            apiKey: "AIzaSyCYFZcwdEVkH6Hbi1hM5SB0WFHhBXOxBY8", // Replace with your config
+            authDomain: "ginza-task-app.firebaseapp.com", // Replace with your config
+            projectId: "ginza-task-app", // Replace with your config
+            storageBucket: "ginza-task-app.appspot.com", // Replace with your config
+            messagingSenderId: "681288384339", // Replace with your config
+            appId: "1:681288384339:web:cbbff40c9bf0dba27baba6" // Replace with your config
+        };
+        // --- END OF FIREBASE CONFIGURATION ---
+
+        // --- !!! GOOGLE FORM & SHEET CONFIGURATION !!! ---
+        // You MUST replace this base URL with your own from the Google Form's "Get pre-filled link",
+        // BUT REMOVE ALL THE "&entry.xxx=..." parameters.
+        // It should only contain the base URL up to "?usp=pp_url"
+        const GOOGLE_FORM_BASE_URL = "https://docs.google.com/forms/d/e/1FAIpQLSeVrQmUtUk2Emu7uHJpfa_u0UnIviooFw4YFmzHmhYB2nngkQ/viewform?usp=pp_url";
+        // This maps your app's field names to the "entry.xxxx" IDs from your Google Form pre-filled link.
+        // YOU MUST ENSURE THESE entry.xxx IDs MATCH YOUR ACTUAL GOOGLE FORM FIELDS.
+        // Use the "Get pre-filled link" feature on your Google Form to get the correct IDs.
+        const formFieldMapping = {
+            title: "entry.336877355",          // Example ID, please verify from your form
+            description: "entry.174187130",     // Example ID, please verify from your form
+            assigneeName: "entry.670498704",    // Example ID, please verify from your form
+            assigneeEmail: "entry.471053822",   // Example ID, please verify from your form
+            delegatorName: "entry.1110444530",  // Example ID, please verify from your form
+            dueDateField: "entry.712374746",    // Example ID for the Date part of Due Date, please verify
+            dueTimeField: "entry.300611465"     // Example ID for the Time part of Due Date, please verify
+        };
+        // --- END OF GOOGLE CONFIGURATION ---
+
+        // Initialize Firebase
+    const app = firebase.initializeApp(firebaseConfig);
+        const auth = firebase.auth();
+        const db = firebase.firestore();
+        const usersCollection = db.collection('users');
+        const tasksCollection = db.collection('tasks');
+    // Disabled verbose debug logging for production/fast startup. Re-enable only when troubleshooting.
+
+        // --- UTILITY FUNCTIONS ---
+        const getInitials = (name) => {
+            if (!name) return '?';
+            const names = name.trim().split(' ');
+            if (names.length === 1) return names[0].charAt(0).toUpperCase();
+            return `${names[0].charAt(0)}${names[names.length - 1].charAt(0)}`.toUpperCase();
+        };
+        const avatarColors = [
+            'bg-red-500', 'bg-orange-500', 'bg-amber-500', 'bg-yellow-500',
+            'bg-lime-500', 'bg-green-500', 'bg-emerald-500', 'bg-teal-500',
+            'bg-cyan-500', 'bg-sky-500', 'bg-blue-500', 'bg-indigo-500',
+            'bg-violet-500', 'bg-purple-500', 'bg-fuchsia-500', 'bg-pink-500', 'bg-rose-500'
+        ];
+        const getColorForName = (name) => {
+            if (!name) return 'bg-gray-500';
+            const charCodeSum = name.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
+            return avatarColors[charCodeSum % avatarColors.length];
+        };
+
+        // Converts 12-hour time components (Hour, Minute, Period) to 24-hour format string (HH:MM)
+        const formatTimeForDate = (hour, minute, period) => {
+            let h = parseInt(hour, 10);
+            const m = parseInt(minute, 10);
+
+            if (period === 'PM' && h !== 12) {
+                h += 12;
+            } else if (period === 'AM' && h === 12) {
+                h = 0; // Midnight
+            }
+
+            return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+        };
+        // Calculates delay in days and hours
+        const calculateDelay = (dueDateStr, completedAtStr) => {
+            if (!completedAtStr) return null;
+            const dueDate = new Date(dueDateStr);
+            const completedAt = new Date(completedAtStr);
+            if (completedAt <= dueDate) return { totalMilliseconds: 0, delayString: 'On Time' };
+            const diffMs = completedAt - dueDate;
+            const totalHours = Math.floor(diffMs / (1000 * 60 * 60));
+            const days = Math.floor(totalHours / 24);
+            const hours = totalHours % 24;
+            return {
+                totalMilliseconds: diffMs,
+                delayString: `${days}d ${hours}h`
+            };
+        };
+
+        // --- COMMON COMPONENTS ---
+
+        function Avatar({ name, size = 'w-10 h-10', onClick }) {
+            const initials = getInitials(name);
+            const bgColor = getColorForName(name);
+            return (
+                <div
+                    className={`flex items-center justify-center rounded-full ${bgColor} text-white font-bold text-sm ${size} flex-shrink-0 cursor-pointer`}
+                    onClick={onClick}
+                >
+                    {initials}
+                </div>
+            );
+        }
+
+        // Reusable Header Component
+        function Header({ loggedInUser, onSignOut, onProfileClick }) {
+            const isAdmin = loggedInUser.role === 'Admin';
+            return (
+                <header className="bg-white shadow">
+                    <div className="max-w-7xl mx-auto py-4 px-4 sm:px-6 lg:px-8 flex justify-between items-center">
+                        {/* Ginza Logo and Company Name (Req 2) */}
+                        <div className="flex items-center space-x-3">
+                            <img
+                                src="https://www.ginzalimited.com/cdn/shop/files/Ginza_logo.jpg?v=1668509673&width=500"
+                                alt="Ginza Logo"
+                                className="h-8 sm:h-10 rounded-lg"
+                            />
+                            <span className="text-xl font-bold text-gray-800 hidden sm:inline">Ginza Industries Ltd.</span>
+                        </div>
+                        <div className="flex items-center space-x-4">
+                            <span className="text-sm font-medium text-gray-700 hidden sm:inline">{loggedInUser.name} ({isAdmin ? 'Admin' : 'User'})</span>
+                            {/* Avatar */}
+                            <Avatar name={loggedInUser.name} size="w-8 h-8" onClick={onProfileClick}/>
+                            <button onClick={onSignOut} className="text-sm font-medium text-red-600 hover:text-red-500">
+                                Sign Out
+                            </button>
+                        </div>
+                    </div>
+                </header>
+            );
+        }
+
+        function TaskCard({ task, loggedInUser, onUpdateStatus, onAddCompletionNote, onDelete }) {
+            const [completionNote, setCompletionNote] = useState('');
+            const isAssignee = loggedInUser.uid === task.assignee.uid;
+            const isDelegator = loggedInUser.uid === task.delegator.uid;
+
+            const dueDate = task.dueDate ? new Date(task.dueDate) : null;
+            const completedAt = task.completedAt ? new Date(task.completedAt) : null;
+            const isOverdue = dueDate && dueDate < new Date() && task.status !== 'Completed';
+
+            const formattedDueDate = dueDate ? dueDate.toLocaleString('en-US', {
+                year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true
+            }) : 'No due date';
+            const delayInfo = task.status === 'Completed' ? calculateDelay(task.dueDate, task.completedAt) : null;
+
+            const statusStyles = {
+                Pending: { bg: 'bg-yellow-100', text: 'text-yellow-800', border: 'border-yellow-500' },
+                'In Progress': { bg: 'bg-blue-100', text: 'text-blue-800', border: 'border-blue-500' },
+                Completed: { bg: 'bg-green-100', text: 'text-green-800', border: 'border-green-500' },
+            };
+            const currentStatusStyle = statusStyles[task.status] || { bg: 'bg-gray-100', text: 'text-gray-800', border: 'border-gray-500' };
+
+            const handleNoteSubmit = () => {
+                onAddCompletionNote(task.id, completionNote);
+                setCompletionNote('');
+            };
+
+            const handleDelete = () => {
+                if (confirm('Are you sure you want to delete this task?')) {
+                    onDelete(task.id);
+                }
+            };
+
+            const replyToDelegatorLink = `mailto:${task.delegator.email}?subject=${encodeURIComponent(`Re: ${task.title}`)}&body=${encodeURIComponent(`\n\n--- Original Task ---\nTitle: ${task.title}\nDescription: ${task.description}\n`)}`;
+
+            return (
+                <div className={`bg-white p-5 rounded-lg shadow-md border-l-4 ${isOverdue ? 'border-red-500' : currentStatusStyle.border} fade-in`}>
+                    <div className="flex justify-between items-start">
+                        <div>
+                            <h3 className="text-lg font-bold text-gray-800">{task.title}</h3>
+                            <div className="flex items-center text-sm text-gray-500 mt-1">
+                                <span className="mr-4">To: <span className="font-medium text-gray-700">{task.assignee.name}</span></span>
+                                <span>From: <span className="font-medium text-gray-700">{task.delegator.name}</span></span>
+                            </div>
+                        </div>
+                        <div className="flex items-center space-x-2">
+                            <Avatar name={task.assignee.name} />
+                            {(isDelegator || loggedInUser.role === 'Admin') && (
+                                <button
+                                    onClick={handleDelete}
+                                    className="p-2 text-red-600 hover:bg-red-50 rounded-md transition"
+                                    title="Delete task"
+                                >
+                                    <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+                                        <path fillRule="evenodd" d="M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 8a1 1 0 012 0v6a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v6a1 1 0 102 0V8a1 1 0 00-1-1z" clipRule="evenodd" />
+                                    </svg>
+                                </button>
+                            )}
+                        </div>
+                    </div>
+
+                    <p className="text-gray-600 mt-3">{task.description}</p>
+
+                    {task.remindersEnabled && (
+                        <div className="mt-3 flex items-center text-xs text-gray-500">
+                            <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 mr-1.5" viewBox="0 0 20 20" fill="currentColor">
+                                <path d="M10 2a6 6 0 00-6 6v3.586l-1.707 1.707A1 1 0 003 15h14a1 1 0 00.707-1.707L16 11.586V8a6 6 0 00-6-6zM10 18a3 3 0 01-3-3h6a3 3 0 01-3 3z" />
+                            </svg>
+                            Reminders ON (via Cloud Functions)
+                        </div>
+                    )}
+
+                    <div className="mt-4 pt-4 border-t border-gray-200">
+                        <div className="flex justify-between items-center text-sm">
+                            <span className={`px-3 py-1 text-xs font-semibold rounded-full ${currentStatusStyle.bg} ${currentStatusStyle.text}`}>
+                                {task.status}
+                            </span>
+                            <p className={`font-medium ${isOverdue ? 'text-red-600' : 'text-gray-600'}`}>
+                                Due: {formattedDueDate}
+                            </p>
+                        </div>
+
+                        {task.status === 'Completed' && (
+                            <div className="mt-3 bg-green-50 p-3 rounded-md text-sm">
+                                <p className="font-semibold text-green-800">Completed on: {completedAt ? completedAt.toLocaleString() : 'N/A'}</p>
+                                {delayInfo.totalMilliseconds > 0 ? (
+                                    <p className="text-red-700 mt-1">
+                                        **Delayed**: {delayInfo.delayString} after Due Date
+                                    </p>
+                                ) : (
+                                    <p className="text-green-700 mt-1">
+                                        **Completed On Time**
+                                    </p>
+                                )}
+                                {task.completionNote && <p className="text-green-700 mt-1">Note: {task.completionNote}</p>}
+                            </div>
+                        )}
+                    </div>
+
+                    <div className="mt-4 flex items-center justify-between">
+                        {isAssignee && task.status !== 'Completed' ? (
+                            <div className="flex items-center space-x-2">
+                                {task.status === 'Pending' && <button onClick={() => onUpdateStatus(task.id, 'In Progress')} className="px-3 py-1 text-xs bg-blue-500 text-white rounded-md hover:bg-blue-600 transition">Start Progress</button>}
+                                {task.status === 'In Progress' && <button onClick={() => onUpdateStatus(task.id, 'Completed')} className="px-3 py-1 text-xs bg-green-500 text-white rounded-md hover:bg-green-600 transition">Mark as Completed</button>}
+                                <a href={replyToDelegatorLink} className="px-3 py-1 text-xs bg-gray-500 text-white rounded-md hover:bg-gray-600 transition">Reply via Email</a>
+                            </div>
+                        ) : <div />}
+                    </div>
+
+                    {isAssignee && task.status === 'Completed' && !task.completionNote && (
+                        <div className="mt-4 space-y-2">
+                            <textarea
+                                value={completionNote}
+                                onChange={(e) => setCompletionNote(e.target.value)}
+                                placeholder="Add completion notes (optional)..."
+                                className="w-full p-2 text-sm border rounded-md focus:ring-indigo-500 focus:border-indigo-500"
+                                rows="2"
+                            />
+                            <button onClick={handleNoteSubmit} className="px-3 py-1 text-xs bg-indigo-500 text-white rounded-md hover:bg-indigo-600 transition">Add Note</button>
+                        </div>
+                    )}
+
+                    {/* Show assigned/created timestamp */}
+                    {task.createdAt && (
+                      <div className="text-xs text-gray-400 mt-1">
+                        Assigned: {new Date(task.createdAt).toLocaleString()}
+                      </div>
+                    )}
+                </div>
+            );
+        }
+
+        function TaskList({ tasks, loggedInUser, onUpdateStatus, onAddCompletionNote, onDelete }) {
+            return (
+                <div className="space-y-4">
+                    {tasks.length > 0 ? (
+                        tasks.map(task => (
+                            <TaskCard key={task.id} task={task} loggedInUser={loggedInUser} onUpdateStatus={onUpdateStatus} onAddCompletionNote={onAddCompletionNote} onDelete={onDelete} />
+                        ))
+                    ) : (
+                        <div className="text-center py-10 bg-white rounded-lg shadow-md">
+                            <p className="text-gray-500">No tasks match the current filters.</p>
+                        </div>
+                    )}
+                </div>
+            );
+        }
+
+        // --- TaskForm (Req 3: Date/Time separated for clarity and proper format) ---
+        function TaskForm({ team, onAddTask, loggedInUser }) {
+            const [title, setTitle] = useState('');
+            const [description, setDescription] = useState('');
+            const [assigneeUid, setAssigneeUid] = useState('');
+            const [datePart, setDatePart] = useState('');
+            const [hourPart, setHourPart] = useState('09'); // Default 9 AM
+            const [minutePart, setMinutePart] = useState('00');
+            const [periodPart, setPeriodPart] = useState('AM');
+            const [remindersEnabled, setRemindersEnabled] = useState(true);
+            const [isLoading, setIsLoading] = useState(false);
+            const [error, setError] = useState(null);
+
+            // Filter team based on loggedInUser role for delegation (Req 3 Logic)
+            const assignableUsers = useMemo(() => {
+                // Only include active users (isActive !== false) so Pending users are not shown for assignment.
+                if (loggedInUser.role === 'Admin') {
+                    // Admin can delegate to ANYONE (Admin or User) except themselves
+                    return team.filter(m => m.uid !== loggedInUser.uid && m.isActive !== false);
+                } else {
+                    // Regular users can only assign tasks to themselves (show only current user)
+                    return team.filter(m => m.uid === loggedInUser.uid && m.isActive !== false);
+                }
+            }, [team, loggedInUser]);
+
+            const handleSubmit = async (e) => {
+                e.preventDefault();
+                setError(null);
+
+                if (!title || !assigneeUid || !datePart || !hourPart || !minutePart || !periodPart) {
+                    setError('Title, Assignee, Due Date, and Due Time are required.');
+                    return;
+                }
+                const assignee = assignableUsers.find(member => member.uid === assigneeUid);
+                if (!assignee) {
+                    setError('Invalid assignee selected.');
+                    return;
+                }
+
+                setIsLoading(true);
+                try {
+                    const timeString = formatTimeForDate(hourPart, minutePart, periodPart); // e.g., "13:20"
+                    const dateOnly = datePart; // datePart is already in YYYY-MM-DD format, e.g., "2025-11-07"
+                    // ISO 8601 format: YYYY-MM-DDTHH:MM:SS.sssZ for internal app/Firebase storage
+                    const fullDueDate = `${dateOnly}T${timeString}:00.000`;
+
+                    // Validate that assignee has a uid before proceeding
+                    const cleanAssignee = {
+                        uid: assignee.uid || assigneeUid,
+                        name: assignee.name || '',
+                        email: assignee.email || ''
+                    };
+                    if (!cleanAssignee.uid) {
+                        setError('Selected assignee has no valid ID. Please refresh and try again.');
+                        setIsLoading(false);
+                        return;
+                    }
+
+                    const taskData = {
+                        title,
+                        description,
+                        assignee: cleanAssignee,
+                        dueDate: fullDueDate, // Use combined value (ISO string) for Firebase
+                        remindersEnabled,
+                        delegator: {
+                            uid: loggedInUser.uid,
+                            name: loggedInUser.name,
+                            email: loggedInUser.email
+                        },
+                        status: 'Pending',
+                        createdAt: new Date().toISOString(),
+                        completedAt: null,
+                        completionNote: null,
+                        remindersSent: {} // Used by Cloud Function to track sent reminders
+                    };
+
+                    // Step 1: Save the task to Firebase for the real-time app dashboard
+                    await onAddTask(taskData);
+
+                    // Step 2: Construct the pre-filled Google Form URL (for email trigger)
+                    const params = new URLSearchParams();
+                    params.append(formFieldMapping.title, taskData.title);
+                    params.append(formFieldMapping.description, taskData.description);
+                    params.append(formFieldMapping.assigneeName, cleanAssignee.name);
+                    params.append(formFieldMapping.assigneeEmail, cleanAssignee.email);
+                    params.append(formFieldMapping.delegatorName, taskData.delegator.name);
+                    // Corrected usage for date and time fields
+                    params.append(formFieldMapping.dueDateField, dateOnly);   // Send only the date (YYYY-MM-DD)
+                    params.append(formFieldMapping.dueTimeField, timeString); // Send only the time (HH:MM)
+                    const prefilledUrl = `${GOOGLE_FORM_BASE_URL}&${params.toString()}`;
+
+                    // Step 3: Open the form in a new tab for the user to submit (Triggers email)
+                    window.open(prefilledUrl, '_blank');
+
+                    // Step 4: Reset the form in the app
+                    setTitle('');
+                    setDescription('');
+                    setAssigneeUid('');
+                    setDatePart('');
+                    setHourPart('09');
+                    setMinutePart('00');
+                    setPeriodPart('AM');
+                    setRemindersEnabled(true);
+
+                } catch (err) {
+                    setError(err.message);
+                } finally {
+                    setIsLoading(false);
+                }
+            };
+
+            const hours = Array.from({ length: 12 }, (_, i) => String(i === 0 ? 12 : i + 1).padStart(2, '0')).slice(0, 12); // 01 to 12
+            const minutes = ['00', '15', '30', '45']; // Minute options
+
+            return (
+                <div className="bg-white p-6 rounded-lg shadow-md">
+                    <h2 className="text-2xl font-bold mb-4 text-gray-800">Delegate a New Task</h2>
+                    <form onSubmit={handleSubmit} className="space-y-4">
+                        <div>
+                            <label htmlFor="title" className="block text-sm font-medium text-gray-700">Task Title</label>
+                            <input type="text" id="title" value={title} onChange={(e) => setTitle(e.target.value)} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500" />
+                        </div>
+                        <div>
+                            <label htmlFor="description" className="block text-sm font-medium text-gray-700">Description (Optional)</label>
+                            <textarea id="description" value={description} onChange={(e) => setDescription(e.target.value)} rows={3} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500" />
+                        </div>
+                        <div className="md:col-span-4">
+                            <label htmlFor="assignee" className="block text-sm font-medium text-gray-700">
+                                Assign To
+                                {loggedInUser.role === 'Admin' ? ' (Excluding Self)' : ' (Users Only)'}
+                            </label>
+                            <select id="assignee" value={assigneeUid} onChange={(e) => setAssigneeUid(e.target.value)} className="mt-1 block w-full pl-3 pr-10 py-2 text-base border-gray-300 focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm rounded-md">
+                                <option value="" disabled>Select a team member</option>
+                                {assignableUsers.map(member => (
+                                    <option key={member.uid} value={member.uid}>{member.name} ({member.role})</option>
+                                ))}
+                            </select>
+                        </div>
+                        <div className="space-y-2">
+                            <label className="block text-sm font-bold text-gray-700">Task Due Date & Time</label>
+                            <div className="grid grid-cols-4 gap-2">
+                                <div className="col-span-4 sm:col-span-1">
+                                    <label htmlFor="due-date-date" className="block text-xs font-medium text-gray-500">Date</label>
+                                    <input type="date" id="due-date-date" value={datePart} onChange={e => setDatePart(e.target.value)} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 text-sm" />
+                                </div>
+                                <div className="col-span-1">
+                                    <label htmlFor="due-hour" className="block text-xs font-medium text-gray-500">Hour</label>
+                                    <select id="due-hour" value={hourPart} onChange={e => setHourPart(e.target.value)} className="mt-1 block w-full pl-3 py-2 text-sm border-gray-300 focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 rounded-md">
+                                        {hours.map(h => <option key={h} value={h}>{h}</option>)}
+                                    </select>
+                                </div>
+                                <div className="col-span-1">
+                                    <label htmlFor="due-minute" className="block text-xs font-medium text-gray-500">Minute</label>
+                                    <select id="due-minute" value={minutePart} onChange={e => setMinutePart(e.target.value)} className="mt-1 block w-full pl-3 py-2 text-sm border-gray-300 focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 rounded-md">
+                                        {minutes.map(m => <option key={m} value={m}>{m}</option>)}
+                                    </select>
+                                </div>
+                                <div className="col-span-1">
+                                    <label htmlFor="due-period" className="block text-xs font-medium text-gray-500">AM/PM</label>
+                                    <select id="due-period" value={periodPart} onChange={e => setPeriodPart(e.target.value)} className="mt-1 block w-full pl-3 py-2 text-sm border-gray-300 focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 rounded-md">
+                                        <option value="AM">AM</option>
+                                        <option value="PM">PM</option>
+                                    </select>
+                                </div>
+                            </div>
+                        </div>
+                        <div className="flex items-center">
+                            <input
+                                id="reminders"
+                                name="reminders"
+                                type="checkbox"
+                                checked={remindersEnabled}
+                                onChange={(e) => setRemindersEnabled(e.target.checked)}
+                                className="h-4 w-4 text-indigo-600 focus:ring-indigo-500 border-gray-300 rounded"
+                            />
+                            <label htmlFor="reminders" className="ml-2 block text-sm text-gray-900">
+                                Send Automatic Reminders (Requires Cloud Functions)
+                            </label>
+                        </div>
+
+                        {error && <p className="text-red-500 text-sm">{error}</p>}
+
+                        <button type="submit" disabled={isLoading} className="w-full flex justify-center py-2 px-4 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 disabled:bg-indigo-400 disabled:cursor-not-allowed">
+                            {isLoading ? 'Delegating...' : 'Delegate Task & Open Form'}
+                        </button>
+                    </form>
+                </div>
+            );
+        }
+
+        // --- TeamMembersDetailsTable Component ---
+        // Added optional onActivateUser handler so Admin can activate pending users from the UI.
+    function TeamMembersDetailsTable({ team, onActivateUser, currentUserUid, onDeleteUser }) {
+            return (
+                <div className="bg-white p-6 rounded-lg shadow-md overflow-x-auto">
+                    <h2 className="text-2xl font-bold mb-4 text-gray-800">Team Members List</h2>
+                    <table className="min-w-full divide-y divide-gray-200">
+                        <thead className="bg-gray-50">
+                            <tr>
+                                <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Name & Role</th>
+                                <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Details</th>
+                                <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Email</th>
+                                {onActivateUser && <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Action</th>}
+                            </tr>
+                        </thead>
+                        <tbody className="bg-white divide-y divide-gray-200">
+                            {team
+                                .filter(m => m.uid !== currentUserUid) // hide self from team list
+                                .sort((a, b) => {
+                                if (a.role === 'Admin' && b.role !== 'Admin') return -1;
+                                if (a.role !== 'Admin' && b.role === 'Admin') return 1;
+                                return a.name.localeCompare(b.name);
+                            }).map((member) => (
+                                <tr key={member.uid} className="hover:bg-gray-50">
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-900">
+                                        <div className="flex items-center">
+                                            <Avatar name={member.name} size="w-8 h-8"/>
+                                            <div className="ml-3">
+                                                <div className="font-bold">{member.name}</div>
+                                                <div className={`text-xs font-semibold ${member.role === 'Admin' ? 'text-red-500' : 'text-indigo-500'}`}>
+                                                    {member.role}
+                                                    {member.isActive === false && <span className="text-orange-500"> (Pending)</span>}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </td>
+                                    <td className="px-6 py-4 text-xs text-gray-500 max-w-xs">
+                                        <p><span className="font-semibold">Desig:</span> {member.designation || 'N/A'}</p>
+                                        <p><span className="font-semibold">Dept:</span> {member.department || 'N/A'}</p>
+                                        <p><span className="font-semibold">BOD:</span> {member.bod || 'N/A'}</p>
+                                    </td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-600">{member.email}</td>
+                                    {onActivateUser && (
+                                        <td className="px-6 py-4 whitespace-nowrap text-sm">
+                                            {member.isActive === false ? (
+                                                <button
+                                                    onClick={async () => {
+                                                        if (!confirm(`Activate user ${member.name}?`)) return;
+                                                        try {
+                                                            await onActivateUser(member.uid);
+                                                            alert(`${member.name} activated.`);
+                                                        } catch (err) {
+                                                            console.error('Activation failed:', err);
+                                                            alert('Failed to activate user: ' + (err.message || err));
+                                                        }
+                                                    }}
+                                                    className="px-3 py-1 bg-green-600 text-white rounded-md hover:bg-green-700 text-xs"
+                                                >
+                                                    Activate
+                                                </button>
+                                            ) : (
+                                                <span className="text-sm text-gray-500">Active</span>
+                                            )}
+                                        </td>
+                                    )}
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            );
+        }
+
+        // --- NEW TeamPerformanceTable Component (Action column removed) ---
+        function TeamPerformanceTable({ teamPerformanceData, onActivateUser }) {
+            return (
+                <div className="bg-white p-6 rounded-lg shadow-md overflow-x-auto mt-8">
+                    <h2 className="text-xl font-bold mb-4 text-gray-800">Team Performance Overview</h2>
+                    <table className="w-full divide-y divide-gray-200">
+                        <thead className="bg-gray-50">
+                            <tr>
+                                <th className="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider whitespace-nowrap">Name</th>
+                                <th className="px-3 py-2 text-center text-xs font-medium text-gray-500 uppercase tracking-wider whitespace-nowrap">Total</th>
+                                <th className="px-3 py-2 text-center text-xs font-medium text-gray-500 uppercase tracking-wider whitespace-nowrap">Pending</th>
+                                <th className="px-3 py-2 text-center text-xs font-medium text-gray-500 uppercase tracking-wider whitespace-nowrap">Overdue</th>
+                                <th className="px-3 py-2 text-center text-xs font-medium text-gray-500 uppercase tracking-wider whitespace-nowrap">On Time</th>
+                                <th className="px-3 py-2 text-center text-xs font-medium text-gray-500 uppercase tracking-wider whitespace-nowrap">Avg Delay</th>
+                                {/* ACTION COLUMN REMOVED AS REQUESTED */}
+                            </tr>
+                        </thead>
+                        <tbody className="bg-white divide-y divide-gray-200">
+                            {teamPerformanceData.map((member) => (
+                                <tr key={member.uid} className="hover:bg-gray-50">
+                                    <td className="px-3 py-3 whitespace-nowrap text-sm font-medium text-gray-900">
+                                        <div className="flex items-center gap-2">
+                                            <Avatar name={member.name} size="w-6 h-6"/>
+                                            <div className="ml-3">
+                                                <div className="font-bold text-xs">{member.name}</div>
+                                                <div className={`text-xs font-semibold ${member.role === 'Admin' ? 'text-red-500' : 'text-indigo-500'}`}>
+                                                    {member.role}
+                                                    {member.isActive === false && <span className="text-orange-500">(P)</span>}
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </td>
+                                    <td className="px-3 py-3 whitespace-nowrap text-sm text-gray-600 text-center font-semibold">{member.totalTasks}</td>
+                                    <td className="px-3 py-3 whitespace-nowrap text-sm text-gray-600 text-center">{member.pendingTasks}</td>
+                                    <td className="px-3 py-3 whitespace-nowrap text-sm text-red-600 font-semibold text-center">{member.overdueTasks}</td>
+                                    <td className="px-3 py-3 whitespace-nowrap text-sm text-green-600 font-semibold text-center">{member.completedOnTime}</td>
+                                    <td className="px-3 py-3 whitespace-nowrap text-center">
+                                        <span className={`px-2 py-1 inline-flex text-xs leading-5 font-semibold rounded-full ${member.averageDelayString === 'N/A' || member.averageDelayString === 'No completed tasks yet' ? 'bg-gray-100 text-gray-700' : member.totalDelayedMs === 0 ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'}`}>
+                                            {member.averageDelayString}
+                                        </span>
+                                    </td>
+                                    {/* ACTION TD REMOVED AS REQUESTED */}
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            );
+        }
+
+        // --- AdminTeamView (Updated to use new tables) ---
+        function AdminTeamView({ team, tasks, loggedInUser, onSignUp, onActivateUser }) {
+            const teamPerformanceData = useMemo(() => {
+                const perfMap = {};
+                team.forEach(member => {
+                    perfMap[member.uid] = {
+                        ...member,
+                        totalTasks: 0,
+                        pendingTasks: 0, // NEW: Tasks that are 'Pending' or 'In Progress'
+                        completedOnTime: 0,
+                        totalDelayedMs: 0,
+                        completedTasks: 0,
+                        overdueTasks: 0, // 'Due Task' is being referred to as Overdue Tasks here
+                    };
+                });
+
+                tasks.forEach(task => {
+                    const member = perfMap[task.assignee.uid];
+                    if (member) {
+                        member.totalTasks++;
+                        const now = new Date();
+                        const dueDate = new Date(task.dueDate);
+
+                        if (task.status === 'Completed' && task.completedAt) {
+                            const delayInfo = calculateDelay(task.dueDate, task.completedAt);
+                            member.completedTasks++;
+                            if (delayInfo.totalMilliseconds > 0) {
+                                member.totalDelayedMs += delayInfo.totalMilliseconds;
+                            } else {
+                                member.completedOnTime++;
+                            }
+                        } else if (task.status === 'Pending' || task.status === 'In Progress') {
+                            member.pendingTasks++;
+                            if (dueDate < now) { // If not completed AND past due
+                                member.overdueTasks++;
+                            }
+                        }
+                    }
+                });
+
+                return Object.values(perfMap).map(member => {
+                    const avgDelayMs = member.completedTasks > 0 ? member.totalDelayedMs / member.completedTasks : 0;
+                    let averageDelayString = 'N/A';
+                    if (member.completedTasks > 0) {
+                        if (member.totalDelayedMs === 0) {
+                            averageDelayString = 'On Time';
+                        } else {
+                            const avgTotalHours = Math.floor(avgDelayMs / (1000 * 60 * 60));
+                            const days = Math.floor(avgTotalHours / 24);
+                            const hours = avgTotalHours % 24;
+                            averageDelayString = `${days}d ${hours}h (Avg)`;
+                        }
+                    } else {
+                        averageDelayString = 'No completed tasks yet';
+                    }
+
+                    return {
+                        ...member,
+                        averageDelayString,
+                        totalDelayedMs: member.totalDelayedMs // Keep for styling comparison
+                    };
+                });
+            }, [team, tasks]);
+
+            return (
+                <div className="max-w-7xl mx-auto space-y-8">
+                    {/* Top Section: User Creation Form */}
+                    <div className="bg-white p-6 rounded-lg shadow-md">
+                        <UserCreationForm onSignUp={onSignUp} />
+                    </div>
+
+                    {/* Middle Section: Team Performance Table */}
+                    <div>
+                        <TeamPerformanceTable teamPerformanceData={teamPerformanceData} onActivateUser={onActivateUser} />
+                    </div>
+
+                    {/* Bottom Section: Team Member Profile Cards Grid */}
+                    <div className="mt-8">
+                        <h2 className="text-2xl font-bold mb-6 text-gray-800">Team Members Overview</h2>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+                            {team
+                                .filter(m => m.uid !== loggedInUser.uid) // hide self from team list
+                                .sort((a, b) => {
+                                    if (a.role === 'Admin' && b.role !== 'Admin') return -1;
+                                    if (a.role !== 'Admin' && b.role === 'Admin') return 1;
+                                    return a.name.localeCompare(b.name);
+                                })
+                                .map((member) => (
+                                    <div key={member.uid} className="bg-white p-6 rounded-lg shadow-md hover:shadow-lg transition flex flex-col items-center text-center border border-gray-200">
+                                        <Avatar name={member.name} size="w-16 h-16" />
+                                        <h3 className="mt-4 text-lg font-bold text-gray-800">{member.name}</h3>
+                                        <p className={`text-sm font-semibold mt-1 ${member.role === 'Admin' ? 'text-red-500' : 'text-indigo-500'}`}>
+                                            {member.role}
+                                            {member.isActive === false && <span className="text-orange-500 block text-xs">(Pending)</span>}
+                                        </p>
+                                        <div className="mt-4 w-full border-t pt-4 space-y-2 text-sm text-gray-600">
+                                            <p><span className="font-semibold text-gray-800">Email:</span> <br /> <span className="text-xs break-all">{member.email}</span></p>
+                                            <p><span className="font-semibold text-gray-800">Designation:</span> <br /> {member.designation || 'N/A'}</p>
+                                            <p><span className="font-semibold text-gray-800">Department:</span> <br /> {member.department || 'N/A'}</p>
+                                            <p><span className="font-semibold text-gray-800">Location:</span> <br /> {member.location || 'N/A'}</p>
+                                        </div>
+                                        {member.isActive === false && (
+                                            <button
+                                                onClick={async () => {
+                                                    if (!confirm(`Activate user ${member.name}?`)) return;
+                                                    try {
+                                                        await onActivateUser(member.uid);
+                                                        alert(`${member.name} activated.`);
+                                                    } catch (err) {
+                                                        console.error('Activation failed:', err);
+                                                        alert('Failed to activate user: ' + (err.message || err));
+                                                    }
+                                                }}
+                                                className="mt-4 w-full px-3 py-2 bg-green-600 text-white rounded-md hover:bg-green-700 text-xs font-medium transition"
+                                            >
+                                                Activate
+                                            </button>
+                                        )}
+                                    </div>
+                                ))}
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // --- UserCreationForm Component ---
+        function UserCreationForm({ onSignUp }) {
+            const [name, setName] = useState('');
+            const [email, setEmail] = useState('');
+            const [password, setPassword] = useState('');
+            const [role, setRole] = useState('User'); // Default role is User
+            const [isLoading, setIsLoading] = useState(false);
+            const [error, setError] = useState(null);
+            const [success, setSuccess] = useState(null);
+
+            const handleSubmit = async (e) => {
+                e.preventDefault();
+                setError(null);
+                setSuccess(null);
+                if (!name || !email || !password || !role) {
+                    setError('All fields are required.');
+                    return;
+                }
+                if (password.length < 6) {
+                    setError('Password must be at least 6 characters long.');
+                    return;
+                }
+
+                setIsLoading(true);
+                try {
+                    await onSignUp({ name, email, password, role });
+                    setSuccess(`User ${name} (${role}) created successfully. The user's account is pending activation.`);
+                    setName('');
+                    setEmail('');
+                    setPassword('');
+                } catch (err) {
+                    setError(err.message);
+                } finally {
+                    setIsLoading(false);
+                }
+            };
+
+            return (
+                <div className="bg-white p-6 rounded-lg shadow-md h-full">
+                    <h2 className="text-2xl font-bold mb-4 text-gray-800">Admin: Create New User Profile</h2>
+                    <p className="text-sm text-red-600 mb-4 font-semibold">
+                        NOTE: The admin will remain logged in. The new user will be 'Pending' and must be activated.
+                    </p>
+                    <form onSubmit={handleSubmit} className="space-y-4">
+                        <div>
+                            <label htmlFor="user-name" className="block text-sm font-medium text-gray-700">Full Name</label>
+                            <input type="text" id="user-name" value={name} onChange={(e) => setName(e.target.value)} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500" required />
+                        </div>
+                        <div>
+                            <label htmlFor="user-email" className="block text-sm font-medium text-gray-700">Email ID (Login Username)</label>
+                            <input type="email" id="user-email" value={email} onChange={(e) => setEmail(e.target.value)} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500" required />
+                        </div>
+                        <div>
+                            <label htmlFor="user-password" className="block text-sm font-medium text-gray-700">Password (Min 6 chars)</label>
+                            <input type="password" id="user-password" value={password} onChange={(e) => setPassword(e.target.value)} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500" required />
+                        </div>
+                        <div>
+                            <label htmlFor="user-role" className="block text-sm font-medium text-gray-700">Role</label>
+                            <select id="user-role" value={role} onChange={(e) => setRole(e.target.value)} className="mt-1 block w-full pl-3 pr-10 py-2 text-base border-gray-300 focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 sm:text-sm rounded-md">
+                                <option value="User">User</option>
+                                <option value="Admin">Admin</option>
+                            </select>
+                        </div>
+
+                        {error && <p className="text-red-500 text-sm">{error}</p>}
+                        {success && <p className="text-green-500 text-sm">{success}</p>}
+
+                        <button type="submit" disabled={isLoading} className="w-full flex justify-center py-2 px-4 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 disabled:bg-indigo-400 disabled:cursor-not-allowed">
+                            {isLoading ? 'Creating User...' : 'Create User'}
+                        </button>
+                    </form>
+                </div>
+            );
+        }
+
+        // --- CurrentProfileCard Component ---
+        function CurrentProfileCard({ user }) {
+            return (
+                <div className="bg-white p-6 rounded-lg shadow-md flex flex-col items-center text-center">
+                    <Avatar name={user.name} size="w-20 h-20" />
+                    <h3 className="mt-4 text-xl font-bold text-gray-800">{user.name}</h3>
+                    <p className={`text-sm font-semibold ${user.role === 'Admin' ? 'text-red-500' : 'text-indigo-500'}`}>{user.role}</p>
+                    <div className="mt-4 w-full border-t pt-4 text-left space-y-2 text-sm text-gray-600">
+                        <p><span className="font-semibold text-gray-800">Email:</span> {user.email}</p>
+                        <p><span className="font-semibold text-gray-800">Designation:</span> {user.designation || 'N/A'}</p>
+                        <p><span className="font-semibold text-gray-800">Department:</span> {user.department || 'N/A'}</p>
+                        <p><span className="font-semibold text-gray-800">Location:</span> {user.location || 'N/A'}</p>
+                        <p><span className="font-semibold text-gray-800">BOD:</span> {user.bod || 'N/A'}</p>
+                    </div>
+                </div>
+            );
+        }
+
+        // --- UserProfile Component (NOW INCLUDES TeamMembersDetailsTable) ---
+    function UserProfile({ loggedInUser, onUpdateProfile, onUpdatePassword, team, onActivateUser }) { // Added 'team' prop and optional onActivateUser
+            const [name, setName] = useState(loggedInUser.name || '');
+            const [bod, setBod] = useState(loggedInUser.bod || '');
+            const [department, setDepartment] = useState(loggedInUser.department || '');
+            const [location, setLocation] = useState(loggedInUser.location || '');
+            const [designation, setDesignation] = useState(loggedInUser.designation || '');
+            const [profileLoading, setProfileLoading] = useState(false);
+            const [profileSuccess, setProfileSuccess] = useState('');
+            const [profileError, setProfileError] = useState('');
+
+            // Password Change State
+            const [oldPassword, setOldPassword] = useState('');
+            const [newPassword, setNewPassword] = useState('');
+            const [passwordLoading, setPasswordLoading] = useState(false);
+            const [passwordSuccess, setPasswordSuccess] = useState('');
+            const [passwordError, setPasswordError] = useState('');
+
+            useEffect(() => {
+                setName(loggedInUser.name || '');
+                setBod(loggedInUser.bod || '');
+                setDepartment(loggedInUser.department || '');
+                setLocation(loggedInUser.location || '');
+                setDesignation(loggedInUser.designation || '');
+            }, [loggedInUser]);
+
+            const handleProfileSubmit = async (e) => {
+                e.preventDefault();
+                setProfileError('');
+                setProfileSuccess('');
+                setProfileLoading(true);
+                const newProfileData = { name, bod, department, location, designation };
+                try {
+                    await onUpdateProfile(loggedInUser.uid, newProfileData);
+                    setProfileSuccess('Profile updated successfully!');
+                } catch (err) {
+                    setProfileError(err.message || 'Failed to update profile.');
+                } finally {
+                    setProfileLoading(false);
+                }
+            };
+
+            const handlePasswordSubmit = async (e) => {
+                e.preventDefault();
+                setPasswordError('');
+                setPasswordSuccess('');
+                setPasswordLoading(true);
+
+                if (newPassword.length < 6) {
+                    setPasswordError('New password must be at least 6 characters.');
+                    setPasswordLoading(false);
+                    return;
+                }
+
+                try {
+                    await onUpdatePassword(oldPassword, newPassword);
+                    setPasswordSuccess('Password updated successfully! Please remember your new password.');
+                    setOldPassword('');
+                    setNewPassword('');
+                } catch (err) {
+                    // Check for specific Firebase error messages
+                    let errorMessage = err.message || 'Failed to change password. Please re-check your old password.';
+                    if (err.code === 'auth/wrong-password') {
+                        errorMessage = 'Incorrect old password. Please try again.';
+                    } else if (err.code === 'auth/requires-recent-login') {
+                        errorMessage = 'Authentication expired. Please sign out and sign back in to change your password.';
+                    }
+                    setPasswordError(errorMessage);
+                } finally {
+                    setPasswordLoading(false);
+                }
+            };
+
+            return (
+                <div className="max-w-7xl mx-auto py-6 sm:px-6 lg:px-8">
+                    <h1 className="text-3xl font-extrabold text-gray-900 mb-6">User Profile & Settings</h1>
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+                        {/* LEFT COLUMN: Update Profile Form (lg:col-span-2) */}
+                        <div className="lg:col-span-2 space-y-8">
+                            {/* User Profile Details */}
+                            <div className="bg-white p-6 rounded-lg shadow-md">
+                                <h2 className="text-2xl font-bold mb-6 text-gray-800">Update Profile Details</h2>
+                                <form onSubmit={handleProfileSubmit} className="space-y-4">
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                        <div>
+                                            <label htmlFor="name" className="block text-sm font-medium text-gray-700">Full Name</label>
+                                            <input type="text" id="name" value={name} onChange={(e) => setName(e.target.value)} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm" required />
+                                        </div>
+                                        <div>
+                                            <label htmlFor="designation" className="block text-sm font-medium text-gray-700">Designation</label>
+                                            <input type="text" id="designation" value={designation} onChange={(e) => setDesignation(e.target.value)} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm" />
+                                        </div>
+                                        <div>
+                                            <label htmlFor="department" className="block text-sm font-medium text-gray-700">Department</label>
+                                            <input type="text" id="department" value={department} onChange={(e) => setDepartment(e.target.value)} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm" />
+                                        </div>
+                                        <div>
+                                            <label htmlFor="location" className="block text-sm font-medium text-gray-700">Location</label>
+                                            <input type="text" id="location" value={location} onChange={(e) => setLocation(e.target.value)} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm" />
+                                        </div>
+                                        <div>
+                                            <label htmlFor="bod" className="block text-sm font-medium text-gray-700">BOD (Date of Birth)</label>
+                                            <input type="date" id="bod" value={bod} onChange={(e) => setBod(e.target.value)} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm" />
+                                        </div>
+                                        <div>
+                                            <label htmlFor="email-display" className="block text-sm font-medium text-gray-700">Email ID (Login)</label>
+                                            <input type="email" id="email-display" value={loggedInUser.email} disabled className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm bg-gray-50 text-gray-500 cursor-not-allowed" />
+                                        </div>
+                                    </div>
+                                    {profileError && <p className="text-sm text-red-500">{profileError}</p>}
+                                    {profileSuccess && <p className="text-sm text-green-500">{profileSuccess}</p>}
+                                    <button type="submit" disabled={profileLoading} className="w-full flex justify-center py-2 px-4 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 disabled:bg-indigo-400">
+                                        {profileLoading ? 'Updating...' : 'Update Profile'}
+                                    </button>
+                                </form>
+                            </div>
+                        </div>
+
+                        {/* RIGHT COLUMN: Current Profile Card AND CHANGE PASSWORD (lg:col-span-1) */}
+                        <div className="lg:col-span-1 space-y-8">
+                            {/* Current Profile Card (KEEP) */}
+                            <CurrentProfileCard user={loggedInUser} />
+
+                            {/* Change Password Form (MOVED TO RIGHT) */}
+                            <div className="bg-white p-6 rounded-lg shadow-md">
+                                <h2 className="text-xl font-bold mb-4 text-gray-800">Change Password</h2>
+                                <form onSubmit={handlePasswordSubmit} className="space-y-4">
+                                    <div>
+                                        <label htmlFor="old-password" className="block text-sm font-medium text-gray-700">Old Password</label>
+                                        <input type="password" id="old-password" value={oldPassword} onChange={(e) => setOldPassword(e.target.value)} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm" required />
+                                    </div>
+                                    <div>
+                                        <label htmlFor="new-password" className="block text-sm font-medium text-gray-700">New Password (min 6 chars)</label>
+                                        <input type="password" id="new-password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} className="mt-1 block w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm" required />
+                                    </div>
+                                    {passwordError && <p className="text-sm text-red-500">{passwordError}</p>}
+                                    {passwordSuccess && <p className="text-sm text-green-500">{passwordSuccess}</p>}
+                                    <button type="submit" disabled={passwordLoading} className="w-full flex justify-center py-2 px-4 border border-transparent rounded-md shadow-sm text-sm font-medium text-white bg-red-600 hover:bg-red-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-red-500 disabled:bg-red-400">
+                                        {passwordLoading ? 'Updating...' : 'Change Password'}
+                                    </button>
+                                </form>
+                            </div>
+
+                            {/* User role message (KEEP for User role) */}
+                            {loggedInUser.role === 'User' && ( // For regular users, show only their own basic details or a subset if desired
+                                <div className="bg-white p-6 rounded-lg shadow-md mt-8">
+                                    <h3 className="text-xl font-bold text-gray-800 mb-4">About Our Team</h3>
+                                    <p className="text-gray-600 text-sm"> You can view your own profile details above. For a comprehensive list of all team members, please contact an administrator. </p>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        function Dashboard({ tasks, team, onAddTask, loggedInUser, onUpdateStatus, onAddCompletionNote, onDeleteTask }) {
+            const isAdmin = loggedInUser.role === 'Admin';
+            const [filterStatus, setFilterStatus] = useState('All');
+            const [filterAssignee, setFilterAssignee] = useState(isAdmin ? 'All' : loggedInUser.uid);
+            const [isTaskListVisible, setIsTaskListVisible] = useState(true);
+
+            // Tasks relevant to the logged-in user
+            const relevantTasks = useMemo(() => {
+                if (isAdmin) {
+                    console.log('👨‍💼 Admin view - showing all tasks:', tasks.length, 'tasks');
+                    return tasks;
+                } else {
+                    const filtered = tasks.filter(t => t.assignee.uid === loggedInUser.uid);
+                    console.log('👤 User view filtering - Logged in user uid:', loggedInUser.uid);
+                    console.log('   Total tasks available:', tasks.length);
+                    console.log('   Tasks matching user:', filtered.length);
+                    console.log('   Filtered tasks:', filtered.map(t => ({ id: t.id, title: t.title, assigneeUid: t.assignee.uid })));
+                    return filtered;
+                }
+            }, [tasks, loggedInUser, isAdmin]);
+
+            const sortedTasks = useMemo(() => {
+                // Sort by status (Pending, In Progress, then Completed), then by due date (oldest first)
+                const statusOrder = { 'Pending': 1, 'In Progress': 2, 'Completed': 3 };
+                return [...relevantTasks].sort((a, b) => {
+                    // Primary sort: Status
+                    if (statusOrder[a.status] !== statusOrder[b.status]) {
+                        return statusOrder[a.status] - statusOrder[b.status];
+                    }
+                    // Secondary sort: Due Date
+                    return new Date(a.dueDate) - new Date(b.dueDate);
+                });
+            }, [relevantTasks]);
+
+            const filteredTasks = useMemo(() => {
+                return sortedTasks.filter(task => {
+                    const statusMatch = filterStatus === 'All' || task.status === filterStatus;
+                    const assigneeMatch = !isAdmin || filterAssignee === 'All' || task.assignee.uid === filterAssignee;
+                    return statusMatch && assigneeMatch;
+                });
+            }, [sortedTasks, filterStatus, filterAssignee, isAdmin]);
+
+            const taskCounts = useMemo(() => {
+                const counts = { All: 0, Pending: 0, 'In Progress': 0, Completed: 0, Due: 0 };
+                relevantTasks.forEach(task => {
+                    counts.All++;
+                    counts[task.status]++;
+                    if (task.status !== 'Completed' && new Date(task.dueDate) < new Date()) {
+                        counts.Due++;
+                    }
+                });
+                return counts;
+            }, [relevantTasks]);
+
+            const cardStyles = {
+                All: { bg: 'bg-gray-50', text: 'text-gray-700' },
+                Pending: { bg: 'bg-yellow-50', text: 'text-yellow-700' },
+                'In Progress': { bg: 'bg-blue-50', text: 'text-blue-700' },
+                Completed: { bg: 'bg-green-50', text: 'text-green-700' },
+                Due: { bg: 'bg-red-50', text: 'text-red-700', border: 'border-red-500' },
+            };
+
+            return (
+                <div className="max-w-7xl mx-auto grid grid-cols-1 lg:grid-cols-3 gap-8">
+                    <div className="lg:col-span-1 space-y-8">
+                        {/* Task Delegator Title/Form */}
+                        <div className="bg-white p-6 rounded-lg shadow-md">
+                            <h1 className="text-3xl font-extrabold text-indigo-600 mb-4">Task Delegator</h1>
+                            <p className="text-gray-600">{loggedInUser.name} ({loggedInUser.role})</p>
+                        </div>
+                        {/* Task Delegation Form (Enabled for both Admin and User) */}
+                        <TaskForm team={team} onAddTask={onAddTask} loggedInUser={loggedInUser} />
+                    </div>
+
+                    <div className="lg:col-span-2">
+                        {/* Stats Cards */}
+                        <div className="grid grid-cols-2 md:grid-cols-5 gap-4 mb-6">
+                            {Object.entries(taskCounts).map(([status, count]) => {
+                                const style = cardStyles[status];
+                                return (
+                                    <div key={status} className={`${style.bg} p-4 rounded-lg shadow-md text-center border-l-4 ${status === 'Due' ? 'border-red-500' : 'border-gray-200'}`}>
+                                        <p className={`text-sm ${style.text}`}>{status}</p>
+                                        <p className={`text-3xl font-bold ${style.text}`}>{count}</p>
+                                    </div>
+                                );
+                            })}
+                        </div>
+
+                        {/* Filters and Controls */}
+                        <div className="bg-white p-4 rounded-lg shadow-md mb-6">
+                            <div className="flex flex-wrap justify-between items-center gap-4">
+                                <div className="flex items-center space-x-2">
+                                    <h3 className="text-lg font-bold text-gray-800">Tasks List</h3>
+                                    <button onClick={() => setIsTaskListVisible(!isTaskListVisible)} className="text-indigo-600 hover:text-indigo-800 text-sm">
+                                        {isTaskListVisible ? '(Collapse)' : '(Expand)'}
+                                    </button>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-4">
+                                    {isAdmin && (
+                                        <select value={filterAssignee} onChange={(e) => setFilterAssignee(e.target.value)} className="text-sm border-gray-300 rounded-md shadow-sm focus:ring-indigo-500 focus:border-indigo-500" >
+                                            <option value="All">All Members</option>
+                                            {team.map(member => <option key={member.uid} value={member.uid}>{member.name}</option>)}
+                                        </select>
+                                    )}
+                                    <div className="flex space-x-1 bg-gray-100 p-1 rounded-md">
+                                        {['All', 'Pending', 'In Progress', 'Completed'].map(status => (
+                                            <button
+                                                key={status}
+                                                onClick={() => setFilterStatus(status)}
+                                                className={`px-3 py-1 text-xs font-medium rounded-md transition ${filterStatus === status ? 'bg-indigo-600 text-white shadow' : 'text-gray-700 hover:bg-gray-200'}`}
+                                            >
+                                                {status}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        {/* Task List */}
+                        {isTaskListVisible && (
+                            <TaskList tasks={filteredTasks} loggedInUser={loggedInUser} onUpdateStatus={onUpdateStatus} onAddCompletionNote={onAddCompletionNote} onDelete={onDeleteTask} />
+                        )}
+                    </div>
+                </div>
+            );
+        }
+
+        function AdminApp({ tasks, team, onAddTask, loggedInUser, onUpdateStatus, onAddCompletionNote, onSignUp, onUpdateProfile, onUpdatePassword, onActivateUser, onDeleteTask }) {
+            const [activeTab, setActiveTab] = useState('dashboard'); // 'dashboard', 'team', or 'profile'
+
+            return (
+                <div className="min-h-screen bg-gray-100">
+                    <Header loggedInUser={loggedInUser} onSignOut={() => auth.signOut()} onProfileClick={() => setActiveTab('profile')} />
+                    <main>
+                        <div className="max-w-7xl mx-auto py-6 sm:px-6 lg:px-8">
+                            <div className="mb-8">
+                                <nav className="flex space-x-4 border-b border-gray-200">
+                                    {['dashboard', 'team', 'profile'].map(tab => (
+                                        <button
+                                            key={tab}
+                                            onClick={() => setActiveTab(tab)}
+                                            className={`py-2 px-4 text-sm font-medium transition -mb-px border-b-2 ${activeTab === tab ? 'text-indigo-600 border-indigo-600' : 'text-gray-600 border-transparent hover:border-gray-300'}`}
+                                        >
+                                            {tab.charAt(0).toUpperCase() + tab.slice(1)}
+                                        </button>
+                                    ))}
+                                </nav>
+                            </div>
+
+                            {activeTab === 'dashboard' && (
+                                <Dashboard
+                                    tasks={tasks}
+                                    team={team}
+                                    onAddTask={onAddTask}
+                                    loggedInUser={loggedInUser}
+                                    onUpdateStatus={onUpdateStatus}
+                                    onAddCompletionNote={onAddCompletionNote}
+                                    onDeleteTask={onDeleteTask}
+                                />
+                            )}
+                            {activeTab === 'team' && (
+                                <AdminTeamView
+                                    team={team}
+                                    tasks={tasks}
+                                    loggedInUser={loggedInUser}
+                                    onSignUp={onSignUp}
+                                    onActivateUser={onActivateUser}
+                                />
+                            )}
+                            {activeTab === 'profile' && (
+                                <UserProfile
+                                    loggedInUser={loggedInUser}
+                                    onUpdateProfile={onUpdateProfile}
+                                    onUpdatePassword={onUpdatePassword}
+                                    team={team} // Pass team to Profile tab
+                                    onActivateUser={onActivateUser}
+                                />
+                            )}
+                        </div>
+                    </main>
+                </div>
+            );
+        }
+
+        function UserApp({ tasks, team, onAddTask, loggedInUser, onUpdateStatus, onAddCompletionNote, onUpdateProfile, onUpdatePassword, onDeleteTask }) {
+            const [activeTab, setActiveTab] = useState('dashboard'); // 'dashboard' or 'profile'
+
+            return (
+                <div className="min-h-screen bg-gray-100">
+                    <Header loggedInUser={loggedInUser} onSignOut={() => auth.signOut()} onProfileClick={() => setActiveTab('profile')} />
+                    <main>
+                        <div className="max-w-7xl mx-auto py-6 sm:px-6 lg:px-8">
+                            <div className="mb-8">
+                                <nav className="flex space-x-4 border-b border-gray-200">
+                                    {['dashboard', 'profile'].map(tab => (
+                                        <button
+                                            key={tab}
+                                            onClick={() => setActiveTab(tab)}
+                                            className={`py-2 px-4 text-sm font-medium transition -mb-px border-b-2 ${activeTab === tab ? 'text-indigo-600 border-indigo-600' : 'text-gray-600 border-transparent hover:border-gray-300'}`}
+                                        >
+                                            {tab.charAt(0).toUpperCase() + tab.slice(1)}
+                                        </button>
+                                    ))}
+                                </nav>
+                            </div>
+
+                            {activeTab === 'dashboard' && (
+                                <Dashboard
+                                    tasks={tasks}
+                                    team={team}
+                                    onAddTask={onAddTask}
+                                    loggedInUser={loggedInUser}
+                                    onUpdateStatus={onUpdateStatus}
+                                    onAddCompletionNote={onAddCompletionNote}
+                                    onDeleteTask={onDeleteTask}
+                                />
+                            )}
+                            {activeTab === 'profile' && (
+                                <UserProfile
+                                    loggedInUser={loggedInUser}
+                                    onUpdateProfile={onUpdateProfile}
+                                    onUpdatePassword={onUpdatePassword}
+                                    team={team} // Pass team to Profile tab
+                                />
+                            )}
+                        </div>
+                    </main>
+                </div>
+            );
+        }
+
+        function App() {
+            const [loggedInUser, setLoggedInUser] = useState(null);
+            const [loadingAuth, setLoadingAuth] = useState(true);
+            const [tasks, setTasks] = useState([]);
+            const [team, setTeam] = useState([]);
+            const [teamFetchError, setTeamFetchError] = useState(null);
+            const [isLoginView, setIsLoginView] = useState(true);
+
+            // Fetch User Data from Firestore
+            // Auth state listener: set loggedInUser once auth resolves.
+            useEffect(() => {
+                const unsubscribeAuth = auth.onAuthStateChanged(async (user) => {
+                    if (user) {
+                        try {
+                            // Fetch user profile data from Firestore
+                            const doc = await usersCollection.doc(user.uid).get();
+                            if (doc.exists) {
+                                const userData = { uid: user.uid, email: user.email, ...doc.data() };
+                                // Check if user is active (new field)
+                                if (userData.isActive === false && userData.role !== 'Admin') {
+                                    auth.signOut(); // Force sign out if pending
+                                    alert('Your account is pending activation by an administrator.');
+                                } else {
+                                    setLoggedInUser(userData);
+                                }
+                            } else {
+                                // Should not happen if signUp process is correct
+                                auth.signOut();
+                            }
+                        } catch (error) {
+                            console.error("Error fetching user data:", error);
+                            auth.signOut();
+                        }
+                    } else {
+                        setLoggedInUser(null);
+                        setTasks([]);
+                        setTeam([]);
+                    }
+                    setLoadingAuth(false);
+                });
+
+                return () => {
+                    unsubscribeAuth();
+                };
+            }, []);
+
+            // Attach team snapshot only after a user is authenticated. This avoids permission errors
+            // when Firestore rules require authentication and prevents the app from getting stuck
+            // on a failing initial team fetch.
+            useEffect(() => {
+                if (!loggedInUser) {
+                    // Clear team when not logged in
+                    setTeam([]);
+                    return;
+                }
+
+                const unsubscribeTeam = usersCollection.onSnapshot(snapshot => {
+                    const fetchedTeam = snapshot.docs.map(doc => ({
+                        uid: doc.id,
+                        ...doc.data()
+                    }));
+                    setTeam(fetchedTeam);
+                    setTeamFetchError(null);
+                }, (error) => {
+                    // Log the error and surface a friendly message in the UI so admin knows to check rules.
+                    console.error("Error fetching team data:", error);
+                    setTeamFetchError(error.message || error.code || 'Failed to fetch team data');
+                });
+
+                return () => unsubscribeTeam();
+            }, [loggedInUser]);
+
+            // Fetch Tasks Data
+            useEffect(() => {
+                if (!loggedInUser) {
+                    setTasks([]);
+                    return;
+                }
+                let query = tasksCollection;
+                const unsubscribeTasks = query.onSnapshot(snapshot => {
+                    const fetchedTasks = snapshot.docs.map(doc => {
+                        const data = doc.data();
+                        // Normalize assignee shape: some tasks may have been saved with different keys
+                        let assignee = null;
+                        if (data.assignee && typeof data.assignee === 'object') {
+                            assignee = {
+                                uid: data.assignee.uid || data.assignee.id || data.assigneeId || data.assigneeUid || null,
+                                name: data.assignee.name || data.assignee.displayName || data.assigneeName || '',
+                                email: data.assignee.email || data.assigneeEmail || ''
+                            };
+                        } else {
+                            // Fallbacks if older tasks used flat fields
+                            assignee = {
+                                uid: data.assigneeUid || data.assignedTo || data.assigneeId || null,
+                                name: data.assigneeName || '',
+                                email: data.assigneeEmail || ''
+                            };
+                        }
+
+                        // If assignee.uid is missing, warn for debugging (visible in browser console)
+                        if (!assignee.uid) {
+                            console.warn('⚠️ Task has no assignee uid:', doc.id, 'Data:', data);
+                        }
+
+                        // DEBUG: Log all tasks being loaded
+                        console.log('📋 Task loaded:', {
+                            id: doc.id,
+                            title: data.title,
+                            assignee: assignee,
+                            loggedInUserUid: loggedInUser?.uid,
+                            matches: assignee.uid === loggedInUser?.uid
+                        });
+
+                        return {
+                            id: doc.id,
+                            ...data,
+                            assignee
+                        };
+                    });
+                    setTasks(fetchedTasks);
+                });
+
+                return unsubscribeTasks;
+            }, [loggedInUser]);
+
+            const handleLogin = (email, password) => {
+                return auth.signInWithEmailAndPassword(email, password);
+            };
+
+            // --- handleSignUp (Admin user creation) ---
+            const handleSignUp = async ({ name, email, password, role }) => {
+                try {
+                    // 1. Create the new user in Firebase Authentication
+                    const userCredential = await auth.createUserWithEmailAndPassword(email, password);
+                    const { user } = userCredential;
+
+                    // 2. Set user data with initial profile fields and isActive: false
+                    await usersCollection.doc(user.uid).set({
+                        name,
+                        email,
+                        role,
+                        bod: '',
+                        department: '',
+                        location: '',
+                        designation: '',
+                        isActive: false // New field: user is not active until admin enables them
+                    });
+
+                    // 3. IMPORTANT: DO NOT LOG OUT THE ADMIN HERE.
+                    // The admin remains logged in and can activate the user.
+                    // For the newly created user, their account is inactive until toggled by an admin.
+                    return true;
+                } catch (error) {
+                    throw error;
+                }
+            };
+
+            const handleAddUpdateTask = (taskData) => {
+                return tasksCollection.add(taskData);
+            };
+
+            const handleUpdateStatus = (taskId, newStatus) => {
+                const updateData = { status: newStatus };
+                if (newStatus === 'Completed') {
+                    updateData.completedAt = new Date().toISOString();
+                }
+                return tasksCollection.doc(taskId).update(updateData);
+            };
+
+            const handleAddCompletionNote = (taskId, note) => {
+                return tasksCollection.doc(taskId).update({ completionNote: note });
+            };
+
+            const handleDeleteTask = (taskId) => {
+                return tasksCollection.doc(taskId).delete();
+            };
+
+            // --- handleUpdateProfile ---
+            const handleUpdateProfile = async (userId, profileData) => {
+                // Update Firestore
+                await usersCollection.doc(userId).update(profileData);
+                // Manually update the state to reflect changes immediately in the profile card
+                setLoggedInUser(prev => ({ ...prev, ...profileData }));
+            };
+
+            // --- handleUpdatePassword ---
+            const handleUpdatePassword = async (oldPassword, newPassword) => {
+                const user = auth.currentUser;
+                // 1. Re-authenticate user with old password
+                const credential = firebase.auth.EmailAuthProvider.credential(user.email, oldPassword);
+                await user.reauthenticateWithCredential(credential);
+                // 2. Update the password
+                await user.updatePassword(newPassword);
+            };
+
+            // --- handleActivateUser ---
+            const handleActivateUser = async (userId) => {
+                await usersCollection.doc(userId).update({ isActive: true });
+            };
+
+            // Only block initial render while authentication status is resolving.
+            // Previously we also waited for `team.length > 0` which caused the app to
+            // stay stuck on the loading screen if Firestore permissions prevented
+            // fetching the team. Render the app even when `team` is empty.
+            if (loadingAuth) {
+                return (
+                    <div className="flex items-center justify-center min-h-screen">
+                        <div className="loader"></div>
+                        <p className="ml-4 text-lg text-gray-700">Loading application...</p>
+                    </div>
+                );
+            }
+
+            // If team fetch failed due to Firestore permissions, show a non-blocking banner
+            const TeamErrorBanner = teamFetchError ? (
+                <div className="max-w-7xl mx-auto mt-4 px-4">
+                    <div className="rounded-md bg-yellow-50 p-4 border-l-4 border-yellow-400">
+                        <div className="flex">
+                            <div className="flex-shrink-0">
+                                <svg className="h-5 w-5 text-yellow-400" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                                    <path fillRule="evenodd" d="M8.257 3.099c.366-.446.958-.686 1.543-.613a2 2 0 011.48.96l5.518 10.89A2 2 0 0116.492 18H3.508a2 2 0 01-1.806-2.664L6.22 4.44a2 2 0 011.452-1.34zM11 14a1 1 0 10-2 0 1 1 0 002 0zm-1-9a1 1 0 00-.993.883L8.9 8.1a1 1 0 001.986 0l.093-2.217A1 1 0 0010 5z" clipRule="evenodd" />
+                                </svg>
+                            </div>
+                            <div className="ml-3">
+                                <p className="text-sm text-yellow-800">Unable to load full team list: {teamFetchError}. This is usually caused by Firestore security rules. Ensure authenticated users (or admins) are allowed to read the <code>users</code> collection.</p>
+                                <p className="mt-1 text-xs text-yellow-700">Tip: Check Firestore rules or activate users manually in the console. New users must have <code>isActive: true</code> to appear in assignment lists.</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            ) : null;
+
+            if (!loggedInUser) {
+                return <AuthScreen onLogin={handleLogin} onToggleView={() => setIsLoginView(!isLoginView)} isLoginView={isLoginView} />;
+            }
+
+            const isAdmin = loggedInUser.role === 'Admin';
+
+            // Render AdminApp with Tabs
+            if (isAdmin) {
+                return (
+                    <AdminApp
+                        tasks={tasks}
+                        team={team}
+                        onAddTask={handleAddUpdateTask}
+                        loggedInUser={loggedInUser}
+                        onUpdateStatus={handleUpdateStatus}
+                        onAddCompletionNote={handleAddCompletionNote}
+                        onSignUp={handleSignUp}
+                        onUpdateProfile={handleUpdateProfile}
+                        onUpdatePassword={handleUpdatePassword}
+                        onActivateUser={handleActivateUser}
+                        onDeleteTask={handleDeleteTask}
+                    />
+                );
+            }
+
+            // Render UserApp with Tabs
+            return (
+                <UserApp
+                    tasks={tasks}
+                    team={team}
+                    onAddTask={handleAddUpdateTask}
+                    loggedInUser={loggedInUser}
+                    onUpdateStatus={handleUpdateStatus}
+                    onAddCompletionNote={handleAddCompletionNote}
+                    onUpdateProfile={handleUpdateProfile}
+                    onUpdatePassword={handleUpdatePassword}
+                    onDeleteTask={handleDeleteTask}
+                />
+            );
+        }
+
+        // --- AUTH COMPONENTS ---
+        function AuthScreen({ onLogin, onToggleView, isLoginView }) {
+            const [email, setEmail] = useState('');
+            const [password, setPassword] = useState('');
+            const [error, setError] = useState(null);
+            const [loading, setLoading] = useState(false);
+
+            const handleSubmit = async (e) => {
+                e.preventDefault();
+                setError(null);
+                setLoading(true);
+                try {
+                    await onLogin(email, password);
+                } catch (err) {
+                    if (err.code === 'auth/user-not-found' || err.code === 'auth/wrong-password') {
+                        setError('Invalid email or password.');
+                    } else if (err.code === 'auth/too-many-requests') {
+                        setError('Too many login attempts. Please try again later.');
+                    } else {
+                        setError(err.message);
+                    }
+                    setLoading(false);
+                }
+            };
+
+            return (
+                <div className="min-h-screen flex items-center justify-center bg-gray-100 py-12 px-4 sm:px-6 lg:px-8">
+                    <div className="max-w-md w-full space-y-8">
+                        <div>
+                            <img
+                                src="https://www.ginzalimited.com/cdn/shop/files/Ginza_logo.jpg?v=1668509673&width=500"
+                                alt="Ginza Logo"
+                                className="h-12 sm:h-16 mx-auto rounded-lg"
+                            />
+                            <h2 className="mt-6 text-center text-3xl font-extrabold text-gray-900">
+                                Sign in to Ginza Task Delegator
+                            </h2>
+                            <p className="mt-2 text-center text-sm text-gray-600">
+                                This is an internal application for task management.
+                            </p>
+                            <p className="mt-2 text-center text-sm font-bold text-red-500">
+                                NOTE: New user creation is only allowed by Admin.
+                            </p>
+                        </div>
+                        <form className="mt-8 space-y-6" onSubmit={handleSubmit}>
+                            <input type="hidden" name="remember" value="true" />
+                            <div className="rounded-md shadow-sm -space-y-px">
+                                <div>
+                                    <label htmlFor="email-address" className="sr-only">Email address</label>
+                                    <input
+                                        id="email-address"
+                                        name="email"
+                                        type="email"
+                                        autoComplete="email"
+                                        required
+                                        value={email}
+                                        onChange={(e) => setEmail(e.target.value)}
+                                        className="appearance-none rounded-none relative block w-full px-3 py-2 border border-gray-300 placeholder-gray-500 text-gray-900 rounded-t-md focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 focus:z-10 sm:text-sm"
+                                        placeholder="Email address"
+                                    />
+                                </div>
+                                <div>
+                                    <label htmlFor="password" className="sr-only">Password</label>
+                                    <input
+                                        id="password"
+                                        name="password"
+                                        type="password"
+                                        autoComplete="current-password"
+                                        required
+                                        value={password}
+                                        onChange={(e) => setPassword(e.target.value)}
+                                        className="appearance-none rounded-none relative block w-full px-3 py-2 border border-gray-300 placeholder-gray-500 text-gray-900 rounded-b-md focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 focus:z-10 sm:text-sm"
+                                        placeholder="Password"
+                                    />
+                                </div>
+                            </div>
+                            {error && <p className="text-sm text-red-500">{error}</p>}
+                            <div>
+                                <button
+                                    type="submit"
+                                    disabled={loading}
+                                    className="group relative w-full flex justify-center py-2 px-4 border border-transparent text-sm font-medium rounded-md text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 disabled:bg-indigo-400"
+                                >
+                                    {loading ? 'Processing...' : 'Sign In'}
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            );
+        }
+
+        // Lists last 20 tasks and prints key fields
+firebase.firestore().collection('tasks').orderBy('createdAt','desc').limit(20).get()
+  .then(q => q.docs.map(d => ({ id: d.id, data: d.data() })))
+  .then(list => { console.table(list.map(x => ({ id: x.id, assignee: x.data.assignee, assigneeUid: x.data.assigneeUid, delegator: x.data.delegator, delegatorUid: x.data.delegatorUid }))); console.log(list[0]); })
+  .catch(err => console.error('Firestore read error:', err));
+
+        console.log('loggedInUser:', window.loggedInUser || (typeof loggedInUser !== 'undefined' ? loggedInUser : 'no window.loggedInUser variable'));
+
+        ReactDOM.render(<App />, document.getElementById('root'));
+
+        // Test read for a specific task by ID (replace 'TASK_ID' with an actual task ID)
+db.collection('tasks').doc('TASK_ID').get().then(doc => {
+  if (!doc.exists) {
+    console.log('Client cannot read task (doc does not exist or read blocked).');
+  } else {
+    console.log('Client read task data:', doc.data());
+  }
+}).catch(err => console.error('Client read error:', err));
+    </script>
+</body>
+</html>

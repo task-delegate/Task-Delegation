@@ -1,0 +1,42 @@
+<!-- 
+CRITICAL FIX: Add this code between line 374 and 375 in index.html
+
+Between:
+    const fullDueDate = `${dateOnly}T${timeString}:00.000`;
+
+AND:
+    const taskData = {
+
+INSERT THIS:
+-->
+
+<!-- ENSURE assignee.uid is ALWAYS saved to Firestore (CRITICAL FIX) -->
+                    // Ensure assignee always has uid field (CRITICAL for Dashboard filtering)
+                    const cleanAssignee = {
+                        uid: assignee.uid || assigneeUid,  // fallback to selected uid
+                        name: assignee.name || '',
+                        email: assignee.email || ''
+                    };
+
+                    if (!cleanAssignee.uid) {
+                        setError('Selected assignee has no valid ID. Please refresh and try again.');
+                        setIsLoading(false);
+                        return;
+                    }
+
+<!-- THEN change line 378 from:
+                        assignee,
+TO:
+                        assignee: cleanAssignee,
+-->
+
+<!-- THEN change lines 401-402 from:
+                    params.append(formFieldMapping.assigneeName, taskData.assignee.name);
+                    params.append(formFieldMapping.assigneeEmail, taskData.assignee.email);
+TO:
+                    params.append(formFieldMapping.assigneeName, cleanAssignee.name);
+                    params.append(formFieldMapping.assigneeEmail, cleanAssignee.email);
+-->
+
+{/* Task Delegation Form (Enabled for both Admin and User) */}
+<TaskForm team={team} onAddTask={onAddTask} loggedInUser={loggedInUser} />

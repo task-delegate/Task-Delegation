@@ -1,0 +1,59 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper to check admin by reading the users/{uid} doc's role field.
+    // get()/exists() are allowed in rules for evaluation.
+    function isAdmin(uid) {
+      return exists(/databases/$(database)/documents/users/$(uid)) &&
+             get(/databases/$(database)/documents/users/$(uid)).data.role == 'Admin';
+    }
+
+    // Users collection
+    match /users/{userId} {
+      // Allow user to read their own profile; allow admins to read any user's profile
+      allow get: if request.auth != null && (request.auth.uid == userId || isAdmin(request.auth.uid));
+      // Allow list (query) only for admins
+      allow list: if request.auth != null && isAdmin(request.auth.uid);
+
+      // Creation: allow user to create their own profile (if they sign up and write their own doc),
+      // or allow admins to create other user docs (admin flow in your app).
+      allow create: if request.auth != null && (request.auth.uid == userId || isAdmin(request.auth.uid));
+
+      // Update: user can update their own doc; admins can update any user.
+      allow update: if request.auth != null && (request.auth.uid == userId || isAdmin(request.auth.uid));
+
+      // Delete: admins only
+      allow delete: if request.auth != null && isAdmin(request.auth.uid);
+    }
+
+    // Tasks collection (matches your app's structure: task.assignee.uid and task.delegator.uid)
+    match /tasks/{taskId} {
+      // Create: authenticated users may create tasks; require delegator.uid == auth.uid to avoid spoofing
+      allow create: if request.auth != null
+                    && request.resource.data.delegator is map
+                    && request.resource.data.delegator.uid == request.auth.uid;
+
+      // Read: delegator, assignee, or admin can read a task
+      allow get: if request.auth != null &&
+                 (isAdmin(request.auth.uid)
+                  || (resource.data.assignee is map && resource.data.assignee.uid == request.auth.uid)
+                  || (resource.data.delegator is map && resource.data.delegator.uid == request.auth.uid));
+
+      // Query (list): allow admins to list all tasks; allow users to query tasks where they are involved.
+      // Note: queries must be supported by indexes and must include allowed constraints.
+      allow list: if request.auth != null && (
+                    isAdmin(request.auth.uid)
+                    // optionally allow users to list their own tasks (requires query constraints)
+                    // || true // avoid enabling broad listing by non-admins unless needed
+                 );
+
+      // Update/Delete: delegator or assignee or admin can update/delete
+      allow update, delete: if request.auth != null && (
+                              isAdmin(request.auth.uid)
+                              || (resource.data.assignee is map && resource.data.assignee.uid == request.auth.uid)
+                              || (resource.data.delegator is map && resource.data.delegator.uid == request.auth.uid)
+                            );
+    }
+  }
+}
